@@ -1,0 +1,361 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  OWNER
+  ADMIN
+  OPERATOR
+}
+
+enum WorkspaceMembershipRole {
+  OWNER
+  ADMIN
+  OPERATOR
+}
+
+enum Provider {
+  META
+  HUBSPOT
+}
+
+enum IntegrationStatus {
+  CONNECTED
+  DISCONNECTED
+  ERROR
+  NEEDS_REAUTH
+}
+
+enum ConversationItemStatus {
+  NEW
+  CLASSIFIED
+  AWAITING_APPROVAL
+  MANUAL_REVIEW
+  READY_TO_SEND
+  SENT
+  QUALIFIED
+  CRM_SYNCED
+  FAILED
+  CLOSED
+}
+
+enum WorkflowRunState {
+  QUEUED
+  RUNNING
+  WAITING_FOR_APPROVAL
+  RETRYING
+  COMPLETED
+  FAILED
+  DEAD_LETTER
+}
+
+enum DraftReplySource {
+  TEMPLATE
+  LLM
+  MANUAL
+}
+
+enum DraftReplyApprovalStatus {
+  DRAFT
+  AWAITING_APPROVAL
+  APPROVED
+  REJECTED
+  SENT
+}
+
+enum CrmSyncOperation {
+  CREATE
+  UPDATE
+  NOTE_CREATE
+  ASSOCIATE
+}
+
+enum CrmSyncStatus {
+  PENDING
+  SUCCESS
+  FAILED
+  RETRYING
+}
+
+enum AttributionStatus {
+  PENDING
+  ATTRIBUTED
+  FAILED
+}
+
+enum AuditActorType {
+  SYSTEM
+  USER
+  WORKER
+}
+
+model User {
+  id                      String             @id @default(cuid())
+  email                   String             @unique
+  name                    String?
+  role                    UserRole           @default(OPERATOR)
+  createdAt               DateTime           @default(now())
+  updatedAt               DateTime           @updatedAt
+  ownedWorkspaces         Workspace[]        @relation("WorkspaceOwner")
+  memberships             WorkspaceMembership[]
+  sessions                Session[]
+  assignedConversationItems ConversationItem[] @relation("ConversationItemAssignee")
+  approvedDraftReplies    DraftReply[]       @relation("DraftReplyApprover")
+}
+
+model Workspace {
+  id                    String                  @id @default(cuid())
+  name                  String
+  ownerUserId           String
+  settingsJson          Json?
+  createdAt             DateTime                @default(now())
+  updatedAt             DateTime                @updatedAt
+  owner                 User                    @relation("WorkspaceOwner", fields: [ownerUserId], references: [id], onDelete: Restrict)
+  memberships           WorkspaceMembership[]
+  integrationConnections IntegrationConnection[]
+  rawWebhookEvents      RawWebhookEvent[]
+  inboundEvents         InboundEvent[]
+  conversationItems     ConversationItem[]
+  crmSyncRecords        CrmSyncRecord[]
+  attributionRecords    AttributionRecord[]
+  auditEvents           AuditEvent[]
+}
+
+model WorkspaceMembership {
+  id          String                  @id @default(cuid())
+  workspaceId String
+  userId      String
+  role        WorkspaceMembershipRole @default(OPERATOR)
+  createdAt   DateTime                @default(now())
+  updatedAt   DateTime                @updatedAt
+  workspace   Workspace               @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user        User                    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, userId])
+  @@index([userId])
+}
+
+model Session {
+  id         String   @id @default(cuid())
+  userId     String
+  tokenHash  String   @unique
+  expiresAt  DateTime
+  lastSeenAt DateTime?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model IntegrationConnection {
+  id                   String            @id @default(cuid())
+  workspaceId          String
+  provider             Provider
+  externalAccountId    String?
+  status               IntegrationStatus @default(DISCONNECTED)
+  accessTokenEncrypted String?
+  refreshTokenEncrypted String?
+  expiresAt            DateTime?
+  capabilitiesJson     Json?
+  metadataJson         Json?
+  createdAt            DateTime          @default(now())
+  updatedAt            DateTime          @updatedAt
+  workspace            Workspace         @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, provider, externalAccountId])
+  @@index([workspaceId, provider])
+  @@index([workspaceId, status])
+}
+
+model RawWebhookEvent {
+  id                  String     @id @default(cuid())
+  workspaceId         String?
+  provider            Provider
+  externalAccountId   String?
+  providerEventId     String?
+  dedupeKey           String     @unique
+  payloadJson         Json
+  headersJson         Json?
+  normalizationStatus String     @default("pending")
+  normalizedAt        DateTime?
+  errorMessage        String?
+  receivedAt          DateTime   @default(now())
+  workspace           Workspace? @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
+  inboundEvent        InboundEvent?
+
+  @@index([provider, providerEventId])
+  @@index([workspaceId, receivedAt])
+}
+
+model InboundEvent {
+  id                String          @id @default(cuid())
+  workspaceId       String
+  rawWebhookEventId String?         @unique
+  provider          Provider
+  providerEventId   String
+  eventType         String
+  externalAccountId String?
+  externalThreadId  String?
+  externalMessageId String?
+  externalUserId    String?
+  payloadJson       Json
+  occurredAt        DateTime
+  ingestedAt        DateTime        @default(now())
+  dedupeKey         String          @unique
+  workspace         Workspace       @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  rawWebhookEvent   RawWebhookEvent? @relation(fields: [rawWebhookEventId], references: [id], onDelete: SetNull)
+  conversationItems ConversationItem[]
+
+  @@unique([workspaceId, provider, providerEventId])
+  @@index([workspaceId, occurredAt])
+  @@index([workspaceId, externalThreadId])
+}
+
+model ConversationItem {
+  id                  String                 @id @default(cuid())
+  workspaceId         String
+  inboundEventId      String                 @unique
+  status              ConversationItemStatus @default(NEW)
+  priority            Int                    @default(3)
+  assignedUserId      String?
+  intentLabel         String?
+  intentConfidence    Decimal?               @db.Decimal(5, 4)
+  requiresApproval    Boolean                @default(true)
+  lastActionAt        DateTime               @default(now())
+  metadataJson        Json?
+  createdAt           DateTime               @default(now())
+  updatedAt           DateTime               @updatedAt
+  workspace           Workspace              @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  inboundEvent        InboundEvent           @relation(fields: [inboundEventId], references: [id], onDelete: Cascade)
+  assignedUser        User?                  @relation("ConversationItemAssignee", fields: [assignedUserId], references: [id], onDelete: SetNull)
+  workflowRuns        WorkflowRun[]
+  draftReplies        DraftReply[]
+  qualificationRecords QualificationRecord[]
+  crmSyncRecords      CrmSyncRecord[]
+  attributionRecords  AttributionRecord[]
+  auditEvents         AuditEvent[]
+
+  @@index([workspaceId, status, lastActionAt])
+  @@index([workspaceId, assignedUserId])
+}
+
+model WorkflowRun {
+  id                 String           @id @default(cuid())
+  conversationItemId String
+  workflowTemplateKey String
+  state              WorkflowRunState @default(QUEUED)
+  attemptCount       Int              @default(0)
+  startedAt          DateTime         @default(now())
+  completedAt        DateTime?
+  failedAt           DateTime?
+  errorMessage       String?
+  createdAt          DateTime         @default(now())
+  updatedAt          DateTime         @updatedAt
+  conversationItem   ConversationItem @relation(fields: [conversationItemId], references: [id], onDelete: Cascade)
+
+  @@index([conversationItemId, state])
+  @@index([state, createdAt])
+}
+
+model DraftReply {
+  id                 String                   @id @default(cuid())
+  conversationItemId String
+  source             DraftReplySource
+  draftText          String                   @db.Text
+  finalText          String?                  @db.Text
+  approvalStatus     DraftReplyApprovalStatus @default(DRAFT)
+  generatedAt        DateTime                 @default(now())
+  approvedBy         String?
+  sentAt             DateTime?
+  promptVersion      String?
+  metadataJson       Json?
+  createdAt          DateTime                 @default(now())
+  updatedAt          DateTime                 @updatedAt
+  conversationItem   ConversationItem         @relation(fields: [conversationItemId], references: [id], onDelete: Cascade)
+  approver           User?                    @relation("DraftReplyApprover", fields: [approvedBy], references: [id], onDelete: SetNull)
+
+  @@index([conversationItemId, approvalStatus])
+  @@index([sentAt])
+}
+
+model QualificationRecord {
+  id                String           @id @default(cuid())
+  conversationItemId String
+  contactName       String?
+  email             String?
+  phone             String?
+  qualificationJson Json?
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+  conversationItem  ConversationItem @relation(fields: [conversationItemId], references: [id], onDelete: Cascade)
+
+  @@unique([conversationItemId])
+  @@index([email])
+  @@index([phone])
+}
+
+model CrmSyncRecord {
+  id                 String           @id @default(cuid())
+  workspaceId        String
+  conversationItemId String
+  provider           Provider
+  targetObjectType   String
+  targetObjectId     String?
+  operation          CrmSyncOperation
+  status             CrmSyncStatus    @default(PENDING)
+  requestFingerprint String
+  errorCode          String?
+  errorMessage       String?
+  attemptedAt        DateTime         @default(now())
+  createdAt          DateTime         @default(now())
+  updatedAt          DateTime         @updatedAt
+  workspace          Workspace        @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  conversationItem   ConversationItem @relation(fields: [conversationItemId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, provider, requestFingerprint])
+  @@index([workspaceId, status, attemptedAt])
+  @@index([conversationItemId])
+}
+
+model AttributionRecord {
+  id                 String            @id @default(cuid())
+  workspaceId        String
+  conversationItemId String
+  sourcePlatform     String
+  sourceAccountId    String?
+  sourceEventType    String
+  crmContactId       String?
+  attributionStatus  AttributionStatus @default(PENDING)
+  createdAt          DateTime          @default(now())
+  updatedAt          DateTime          @updatedAt
+  workspace          Workspace         @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  conversationItem   ConversationItem  @relation(fields: [conversationItemId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, createdAt])
+  @@index([conversationItemId])
+}
+
+model AuditEvent {
+  id                String           @id @default(cuid())
+  workspaceId       String
+  conversationItemId String?
+  eventName         String
+  actorType         AuditActorType
+  actorId           String?
+  correlationId     String?
+  requestId         String?
+  metadataJson      Json?
+  createdAt         DateTime         @default(now())
+  workspace         Workspace        @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  conversationItem  ConversationItem? @relation(fields: [conversationItemId], references: [id], onDelete: SetNull)
+
+  @@index([workspaceId, createdAt])
+  @@index([workspaceId, conversationItemId, createdAt])
+}
